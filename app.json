@@ -13,7 +13,8 @@
     "updates": {
       "enabled": true,
       "checkAutomatically": "ON_LOAD",
-      "fallbackToCacheTimeout": 0
+      "fallbackToCacheTimeout": 0,
+      "url": "https://u.expo.dev/badf3e19-2613-42c0-8ff5-87f038e1565d"
     },
     "splash": {
       "image": "./assets/splash.png",
@@ -37,6 +38,12 @@
     "plugins": [
       "expo-font",
       "expo-updates"
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "badf3e19-2613-42c0-8ff5-87f038e1565d"
+      }
+    },
+    "owner": "mustafa92832"
   }
 }
