@@ -2,7 +2,7 @@ import React, { useState, useContext, useEffect, useRef } from "react";
 import { View, Text, StyleSheet, Alert } from "react-native";
 import { SafeAreaView, Edge } from "react-native-safe-area-context";
 import { MaterialIcons } from "@expo/vector-icons";
-import ViewShot, { CaptureOptions } from "react-native-view-shot";
+import ViewShot, { ViewShotRef } from "react-native-view-shot";
 import { OutfitStackScreenProps } from "../types/navigation";
 import { colors } from "../styles/colors";
 import { typography } from "../styles/globalStyles";
@@ -18,10 +18,6 @@ import { v4 as uuidv4 } from "uuid";
 const ITEM_SIZE = 150;
 
 type Props = OutfitStackScreenProps<"OutfitCanvas">;
-
-type ViewShotRef = {
-  capture: (options?: CaptureOptions) => Promise<string>;
-} & ViewShot;
 
 type CanvasRef = {
   deselectAll: () => void;
@@ -109,11 +105,7 @@ const OutfitCanvasScreen = ({ navigation, route }: Props) => {
       // Wait a frame to ensure background is removed
       await new Promise((resolve) => requestAnimationFrame(resolve));
 
-      const uri = await viewShotRef.current.capture({
-        format: "png",
-        quality: 1,
-        result: "base64",
-      });
+      const uri = await viewShotRef.current.capture();
 
       return uri;
     } catch (error) {
@@ -212,6 +204,7 @@ const OutfitCanvasScreen = ({ navigation, route }: Props) => {
         options={{
           format: "png",
           quality: 1,
+          result: "base64",
         }}
       >
         <View

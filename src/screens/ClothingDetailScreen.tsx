@@ -79,7 +79,7 @@ const DetailField = ({
   disabled?: boolean;
 }) => {
   const [isFocused, setIsFocused] = useState(false);
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
 
   return (
     <View style={styles.detailRow}>
