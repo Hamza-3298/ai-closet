@@ -278,3 +278,175 @@ export async function cloudDeleteTryOn(baseUrl: string, token: string, id: strin
     token,
   });
 }
+
+async function imageUriToPayload(
+  uri: string
+): Promise<{ image_base64?: string; image_url?: string } | null> {
+  if (!uri) return null;
+  if (uri.startsWith("http://") || uri.startsWith("https://")) {
+    return { image_url: uri };
+  }
+  if (uri.startsWith("data:")) {
+    return { image_base64: uri };
+  }
+  try {
+    const base64 = await FileSystem.readAsStringAsync(uri, {
+      encoding: FileSystem.EncodingType.Base64,
+    });
+    const isPng = uri.toLowerCase().endsWith(".png");
+    return {
+      image_base64: `data:${isPng ? "image/png" : "image/jpeg"};base64,${base64}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function cloudRefineImage(
+  baseUrl: string,
+  token: string,
+  imageUri: string
+) {
+  const payload = await imageUriToPayload(imageUri);
+  if (!payload) {
+    return { ok: false, status: 400, error: "Could not read image for cloud refinement." };
+  }
+  return requestJson<{
+    ok: boolean;
+    refined: boolean;
+    mode: string;
+    straighten_angle_deg: number;
+    url: string;
+    image_base64: string;
+  }>(baseUrl, "/api/ai/refine", {
+    method: "POST",
+    token,
+    body: { ...payload, auto_straighten: true, white_bg: true, size: 768 },
+    timeoutMs: 45000,
+  });
+}
+
+export async function cloudCategorizeImage(
+  baseUrl: string,
+  token: string,
+  imageUri: string,
+  hintedColors: string[] = []
+) {
+  const payload = await imageUriToPayload(imageUri);
+  if (!payload) {
+    return { ok: false, status: 400, error: "Could not read image for categorization." };
+  }
+  return requestJson<{
+    category: string;
+    subcategory: string;
+    color: string[];
+    season: string[];
+    occasion: string[];
+    source: "workers-ai" | "fallback";
+  }>(baseUrl, "/api/ai/categorize", {
+    method: "POST",
+    token,
+    body: { ...payload, hinted_colors: hintedColors },
+    timeoutMs: 30000,
+  });
+}
+
+export async function cloudDeconstructOutfit(
+  baseUrl: string,
+  token: string,
+  imageUri: string
+) {
+  const payload = await imageUriToPayload(imageUri);
+  if (!payload) {
+    return { ok: false, status: 400, error: "Could not read outfit image." };
+  }
+  return requestJson<{
+    overallVibe: string;
+    pieces: Array<{
+      name: string;
+      category: string;
+      subcategory: string;
+      color: string[];
+      styleNotes: string;
+      searchQuery: string;
+    }>;
+    source: "workers-ai" | "fallback";
+  }>(baseUrl, "/api/ai/deconstruct-outfit", {
+    method: "POST",
+    token,
+    body: payload,
+    timeoutMs: 35000,
+  });
+}
+
+export async function cloudRateLook(
+  baseUrl: string,
+  token: string,
+  imageUri: string,
+  context: { occasion?: string; aesthetic?: string; weather_summary?: string }
+) {
+  const payload = await imageUriToPayload(imageUri);
+  if (!payload) {
+    return { ok: false, status: 400, error: "Could not read outfit photo." };
+  }
+  return requestJson<{
+    score: number;
+    headline: string;
+    strengths: string[];
+    improvements: string[];
+    swapSuggestions: Array<{
+      targetCategory: string;
+      suggestion: string;
+      recommendedColor: string;
+    }>;
+    source: "workers-ai" | "fallback";
+  }>(baseUrl, "/api/ai/rate-look", {
+    method: "POST",
+    token,
+    body: { ...payload, ...context },
+    timeoutMs: 35000,
+  });
+}
+
+export async function cloudAnalyzePurchase(
+  baseUrl: string,
+  token: string,
+  imageUri: string
+) {
+  const payload = await imageUriToPayload(imageUri);
+  if (!payload) {
+    return { ok: false, status: 400, error: "Could not read item photo." };
+  }
+  return requestJson<{
+    name: string;
+    category: string;
+    subcategory: string;
+    color: string[];
+    season: string[];
+    occasion: string[];
+    styleNotes: string;
+    source: "workers-ai" | "fallback";
+  }>(baseUrl, "/api/ai/analyze-purchase", {
+    method: "POST",
+    token,
+    body: payload,
+    timeoutMs: 30000,
+  });
+}
+
+export async function cloudGetPinterestIdeas(
+  baseUrl: string,
+  token: string,
+  items: Array<{ category: string; subcategory: string; color: string[] }>,
+  aesthetic: string
+) {
+  return requestJson<{
+    ideas: Array<{ title: string; description: string; pinterestQuery: string }>;
+    source: "workers-ai" | "fallback";
+  }>(baseUrl, "/api/ai/pinterest-ideas", {
+    method: "POST",
+    token,
+    body: { items, aesthetic },
+    timeoutMs: 25000,
+  });
+}

@@ -6,6 +6,9 @@ compatibility_date = "2026-01-01"
 # Override JWT_SECRET in production with: npx wrangler secret put JWT_SECRET
 APP_ENV = "production"
 
+[ai]
+binding = "AI"
+
 [[d1_databases]]
 binding = "DB"
 database_name = "ai-closet-db"

@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import jpeg from "jpeg-js";
 import worker, { Env } from "./index";
+import { encodePng, decodePng } from "./studio";
+import { extractJsonObject, uint8ToBase64 } from "./ai";
 
 // Minimal in-memory D1 + R2 test harness for verifying Worker logic without Wrangler network calls
 function createMockEnv(): Env {
@@ -313,4 +316,213 @@ test("tombstones record deletions and clear on re-upsert", async () => {
   const syncAfterReput = await req(env, "GET", "/api/sync", undefined, token);
   assert.equal((syncAfterReput.data as any).clothingItems.length, 1);
   assert.equal((syncAfterReput.data as any).deleted.clothing.length, 0);
+});
+
+test("POST /api/ai/refine never silently fakes success when AI is unavailable", async () => {
+  const env = createMockEnv();
+  const signup = await req(env, "POST", "/auth/signup", {
+    name: "Mustafa",
+    email: "refinefail@example.com",
+    password: "secret123",
+  });
+  const token = (signup.data as any).token;
+  const samplePngBase64 =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+  const res = await req(env, "POST", "/api/ai/refine", { image_base64: samplePngBase64 }, token);
+  assert.equal(res.status, 502);
+  assert.equal((res.data as any).refined, false);
+  assert.ok((res.data as any).error);
+});
+
+test("POST /api/ai/refine removes background from JPEG, straightens, and outputs pure #FFFFFF studio PNG", async () => {
+  // Create a 32x32 opaque JPEG with a light gray background and a tilted dark blue garment block
+  const w = 32;
+  const h = 32;
+  const rgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = (y * w + x) * 4;
+      const inGarment = x >= 11 && x <= 20 && y >= 6 && y <= 25;
+      rgba[p] = inGarment ? 25 : 220;
+      rgba[p + 1] = inGarment ? 45 : 216;
+      rgba[p + 2] = inGarment ? 130 : 210;
+      rgba[p + 3] = 255;
+    }
+  }
+  const encodedJpeg = jpeg.encode({ data: rgba, width: w, height: h }, 95);
+  const jpegDataUri = `data:image/jpeg;base64,${uint8ToBase64(new Uint8Array(encodedJpeg.data))}`;
+
+  const env = createMockEnv();
+  const signup = await req(env, "POST", "/auth/signup", {
+    name: "Mustafa",
+    email: "refineok@example.com",
+    password: "secret123",
+  });
+  const token = (signup.data as any).token;
+
+  const res = await req(
+    env,
+    "POST",
+    "/api/ai/refine",
+    { image_base64: jpegDataUri, auto_straighten: true, white_bg: true, size: 256 },
+    token
+  );
+  assert.equal(res.status, 200);
+  assert.equal((res.data as any).refined, true);
+  assert.equal((res.data as any).mode, "cloud-studio");
+  assert.ok((res.data as any).url.includes("/images/"));
+
+  // Verify the stored PNG is 256x256 and corners are pure #FFFFFF
+  const imgUrl = new URL((res.data as any).url);
+  const fetched = await req(env, "GET", imgUrl.pathname);
+  assert.equal(fetched.status, 200);
+  const decoded = await decodePng(new Uint8Array(fetched.data as ArrayBuffer));
+  assert.equal(decoded.width, 256);
+  assert.equal(decoded.height, 256);
+  assert.equal(decoded.rgba[0], 255);
+  assert.equal(decoded.rgba[1], 255);
+  assert.equal(decoded.rgba[2], 255);
+  assert.equal(decoded.rgba[3], 255);
+
+  // Also verify center pixel is the dark garment (not washed out to white)
+  const centerIdx = (128 * 256 + 128) * 4;
+  assert.ok(decoded.rgba[centerIdx] < 100);
+});
+
+test("extractJsonObject unwraps object response and OpenAI-style choices envelope", () => {
+  const objResponse = extractJsonObject<{ ideas: unknown[] }>({
+    id: "chatcmpl-1",
+    response: { ideas: [{ title: "Test" }] },
+  });
+  assert.ok(objResponse && Array.isArray(objResponse.ideas) && objResponse.ideas.length === 1);
+
+  const choicesResponse = extractJsonObject<{ color: string }>({
+    choices: [{ message: { content: '```json\n{"color":"Black"}\n```' } }],
+  });
+  assert.equal(choicesResponse?.color, "Black");
+});
+
+test("AI vision endpoints: categorize, deconstruct-outfit, rate-look, analyze-purchase, and pinterest-ideas", async () => {
+  const env = createMockEnv();
+  env.AI = {
+    async run(model: string, input: Record<string, unknown>) {
+      const prompt = JSON.stringify(input);
+      if (model.includes("llama-3.1-8b")) {
+        return {
+          response: JSON.stringify({
+            ideas: [
+              {
+                title: "Clean Editorial",
+                description: "Pair the white tee with tailored navy trousers.",
+                pinterestQuery: "white tee navy trousers minimalist outfit",
+              },
+            ],
+          }),
+        };
+      }
+      if (prompt.includes("Reverse-engineer")) {
+        return {
+          response: JSON.stringify({
+            overallVibe: "Minimalist Streetwear",
+            pieces: [
+              {
+                name: "Black Sunglasses",
+                category: "Accessories",
+                subcategory: "Glasses",
+                color: ["Black"],
+                styleNotes: "Acetate frame",
+                searchQuery: "black acetate sunglasses",
+              },
+              {
+                name: "Cream Knit Sweater",
+                category: "Tops",
+                subcategory: "Sweaters/Knits",
+                color: ["Beige"],
+                styleNotes: "Relaxed ribbed knit",
+                searchQuery: "cream ribbed knit sweater",
+              },
+            ],
+          }),
+        };
+      }
+      if (prompt.includes("Rate this outfit")) {
+        return {
+          response: JSON.stringify({
+            score: 8.7,
+            headline: "Sharp tonal layering",
+            strengths: ["Great contrast", "Clean fit"],
+            improvements: ["Add a watch"],
+            swapSuggestions: [
+              {
+                targetCategory: "Footwear",
+                suggestion: "Swap in white leather sneakers",
+                recommendedColor: "White",
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        response: JSON.stringify({
+          category: "Tops",
+          subcategory: "Sweaters/Knits",
+          color: ["Beige", "White"],
+          season: ["Spring/Fall", "Winter"],
+          occasion: ["Casual", "Work"],
+        }),
+      };
+    },
+  };
+
+  const signup = await req(env, "POST", "/auth/signup", {
+    name: "Mustafa",
+    email: "aiendpoints@example.com",
+    password: "secret123",
+  });
+  const token = (signup.data as any).token;
+  const img =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+  const catRes = await req(env, "POST", "/api/ai/categorize", { image_base64: img }, token);
+  assert.equal(catRes.status, 200);
+  assert.equal((catRes.data as any).source, "workers-ai");
+  assert.equal((catRes.data as any).subcategory, "Sweaters/Knits");
+  assert.deepEqual((catRes.data as any).color, ["Beige", "White"]);
+
+  const decRes = await req(env, "POST", "/api/ai/deconstruct-outfit", { image_base64: img }, token);
+  assert.equal(decRes.status, 200);
+  assert.equal((decRes.data as any).overallVibe, "Minimalist Streetwear");
+  assert.equal((decRes.data as any).pieces.length, 2);
+
+  const rateRes = await req(
+    env,
+    "POST",
+    "/api/ai/rate-look",
+    { image_base64: img, occasion: "Work" },
+    token
+  );
+  assert.equal(rateRes.status, 200);
+  assert.equal((rateRes.data as any).score, 8.7);
+  assert.equal((rateRes.data as any).swapSuggestions.length, 1);
+
+  const buyRes = await req(env, "POST", "/api/ai/analyze-purchase", { image_base64: img }, token);
+  assert.equal(buyRes.status, 200);
+  assert.equal((buyRes.data as any).category, "Tops");
+
+  const pinRes = await req(
+    env,
+    "POST",
+    "/api/ai/pinterest-ideas",
+    {
+      items: [
+        { category: "Tops", subcategory: "T-Shirts", color: ["White"] },
+        { category: "Bottoms", subcategory: "Trousers", color: ["Blue"] },
+      ],
+      aesthetic: "Minimalist",
+    },
+    token
+  );
+  assert.equal(pinRes.status, 200);
+  assert.equal((pinRes.data as any).ideas.length, 1);
 });

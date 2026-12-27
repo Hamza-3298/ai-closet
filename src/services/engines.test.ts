@@ -3,6 +3,15 @@ import assert from "node:assert/strict";
 import { generateAllCombinations, scoreColorHarmony } from "./OutfitCombinationEngine";
 import { getShoppingSuggestions, getPersonalizedStyleTips, askStylistQuestion } from "./StyleAdvisor";
 import { mergeWithTombstones } from "./SyncMerge";
+import {
+  buildFallbackPinterestIdeas,
+  evaluatePurchase,
+  findCompletingClosetItems,
+  getDailyWeatherOutfits,
+  matchDetectedPieceToCloset,
+  matchSwapsToCloset,
+} from "./StylistLogic";
+import { mapWeatherToGuidance } from "./WeatherService";
 import { ClothingItem } from "../types/ClothingItem";
 
 const makeItem = (
@@ -141,4 +150,132 @@ test("mergeWithTombstones respects pending offline deletes and schedules flush",
   assert.deepEqual(result.merged.map((i) => i.id), ["other"]);
   assert.deepEqual(result.toPush, []);
   assert.deepEqual(result.pendingDeleteIdsToFlush, ["offline-deleted"]);
+});
+
+test("matchDetectedPieceToCloset identifies owned vs missing pieces with shop and Pinterest links", () => {
+  const closet = [
+    makeItem("t1", "Tops", "T-Shirts", ["White"]),
+    makeItem("s1", "Footwear", "Sneakers", ["White"]),
+  ];
+
+  const owned = matchDetectedPieceToCloset(
+    {
+      name: "White Crewneck Tee",
+      category: "Tops",
+      subcategory: "T-Shirts",
+      color: ["White"],
+      styleNotes: "Relaxed cotton",
+      searchQuery: "white crewneck t-shirt",
+    },
+    closet
+  );
+  assert.equal(owned.inCloset, true);
+  assert.equal(owned.matchedItem?.id, "t1");
+
+  const missing = matchDetectedPieceToCloset(
+    {
+      name: "Black Sunglasses",
+      category: "Accessories",
+      subcategory: "Glasses",
+      color: ["Black"],
+      styleNotes: "Acetate",
+      searchQuery: "black acetate sunglasses",
+    },
+    closet
+  );
+  assert.equal(missing.inCloset, false);
+  assert.ok(missing.shopUrl.includes("google.com/search"));
+  assert.ok(missing.pinterestUrl.includes("pinterest.com/search"));
+});
+
+test("evaluatePurchase flags duplicates and computes unlocked combos for new items", () => {
+  const closet = [
+    makeItem("t1", "Tops", "T-Shirts", ["White"], ["Casual"], ["Spring/Fall", "Summer"]),
+    makeItem("b1", "Bottoms", "Jeans", ["Black"], ["Casual", "Work"], ["Spring/Fall", "Winter"]),
+    makeItem("s1", "Footwear", "Sneakers", ["White"], ["Casual", "Work"], ["Spring/Fall", "Summer"]),
+  ];
+
+  const dupEval = evaluatePurchase(
+    {
+      name: "White T-Shirt",
+      category: "Tops",
+      subcategory: "T-Shirts",
+      color: ["White"],
+      season: ["Summer"],
+      occasion: ["Casual"],
+      styleNotes: "Basic tee",
+    },
+    closet
+  );
+  assert.equal(dupEval.verdict, "Skip (Duplicate)");
+  assert.equal(dupEval.duplicates.length, 1);
+
+  const goodEval = evaluatePurchase(
+    {
+      name: "Navy Blazer",
+      category: "Tops",
+      subcategory: "Jackets & Coats",
+      color: ["Blue"],
+      season: ["Spring/Fall", "Winter"],
+      occasion: ["Work", "Casual"],
+      styleNotes: "Structured jacket",
+    },
+    closet
+  );
+  assert.equal(goodEval.duplicates.length, 0);
+  assert.ok(goodEval.combosUnlocked >= 1);
+  assert.ok(goodEval.matchingItems.length >= 2);
+});
+
+test("buildFallbackPinterestIdeas and findCompletingClosetItems generate tailored Pinterest URLs", () => {
+  const t1 = makeItem("t1", "Tops", "T-Shirts", ["White"]);
+  const b1 = makeItem("b1", "Bottoms", "Jeans", ["Black"]);
+  const s1 = makeItem("s1", "Footwear", "Sneakers", ["White"]);
+
+  const ideas = buildFallbackPinterestIdeas([t1, b1], "Minimalist");
+  const completing = findCompletingClosetItems([t1, b1], [t1, b1, s1]);
+  assert.ok(ideas.length >= 3);
+  assert.ok(ideas[0].pinterestUrl.includes("pinterest.com/search/pins/"));
+  assert.ok(completing.some((i) => i.id === "s1"));
+
+  const swaps = matchSwapsToCloset(
+    [{ targetCategory: "Footwear", suggestion: "Swap in white sneakers", recommendedColor: "White" }],
+    [t1, b1, s1]
+  );
+  assert.equal(swaps[0].closetMatch?.id, "s1");
+});
+
+test("mapWeatherToGuidance and getDailyWeatherOutfits adapt to temperature and occasion", () => {
+  const cold = mapWeatherToGuidance(5, 61, 70);
+  assert.equal(cold.seasonHint, "Winter");
+  assert.match(cold.layerAdvice, /coat|jacket/i);
+
+  const warm = mapWeatherToGuidance(27, 0, 5);
+  assert.equal(warm.seasonHint, "Summer");
+
+  const closet = [
+    makeItem("t1", "Tops", "T-Shirts", ["White"], ["Casual"], ["Summer"]),
+    makeItem("b1", "Bottoms", "Shorts", ["Beige"], ["Casual"], ["Summer"]),
+    makeItem("s1", "Footwear", "Sneakers", ["White"], ["Casual"], ["Summer"]),
+  ];
+  const picks = getDailyWeatherOutfits(
+    closet,
+    {
+      city: "New York",
+      latitude: 40.7,
+      longitude: -74,
+      temperatureC: 27,
+      apparentTemperatureC: 27,
+      highC: 29,
+      lowC: 21,
+      precipitationChance: 5,
+      weatherCode: 0,
+      conditionLabel: warm.conditionLabel,
+      seasonHint: warm.seasonHint,
+      layerAdvice: warm.layerAdvice,
+      fetchedAt: "2026-06-01T12:00:00Z",
+    },
+    "Casual"
+  );
+  assert.equal(picks.length, 1);
 });

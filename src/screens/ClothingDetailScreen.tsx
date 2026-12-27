@@ -286,7 +286,9 @@ const ClothingDetailScreen = ({ route, navigation }: Props) => {
           {Boolean(localItem.imageUri) && !isProcessing && (
             <View style={styles.studioBar}>
               <Text style={styles.studioInfo}>
-                {localItem.straightenAngle
+                {localItem.processingStatus.backgroundRemoval === "error"
+                  ? "Needs Studio Refine"
+                  : localItem.straightenAngle
                   ? `Studio Straightened (${localItem.straightenAngle}°)`
                   : "Studio White-BG Card"}
               </Text>
@@ -297,9 +299,16 @@ const ClothingDetailScreen = ({ route, navigation }: Props) => {
                   setIsRefining(true);
                   try {
                     await refineExistingItem(localItem.id);
-                    Alert.alert("Studio Refined", "Image straightened & placed on white studio background.");
-                  } catch {
-                    Alert.alert("Refine Failed", "Could not refine image right now.");
+                    Alert.alert(
+                      "Studio Refined",
+                      "Image straightened and placed on a pure white studio background."
+                    );
+                  } catch (err) {
+                    const msg =
+                      err instanceof Error
+                        ? err.message
+                        : "Could not refine image in the cloud right now.";
+                    Alert.alert("Refine Failed", msg);
                   } finally {
                     setIsRefining(false);
                   }

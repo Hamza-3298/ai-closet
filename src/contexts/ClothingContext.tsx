@@ -278,23 +278,43 @@ export const ClothingProvider: React.FC<{ children: ReactNode }> = ({ children }
             )
           );
 
-          const refined = await refineClothingImage(imageUri, studioUrl);
+          const refined = await refineClothingImage(imageUri, {
+            studioUrl,
+            cloudApiUrl,
+            authToken,
+          });
           if (storageKeyRef.current !== capturedStorageKey) return;
           targetUri = refined.uri;
           detectedColors = refined.detectedColors;
 
           workingItem = {
             ...workingItem,
-            backgroundRemovedImageUri: refined.uri,
-            refinedWhiteBgUri: refined.uri,
+            backgroundRemovedImageUri: refined.refined ? refined.uri : workingItem.backgroundRemovedImageUri,
+            refinedWhiteBgUri: refined.refined ? refined.uri : workingItem.refinedWhiteBgUri,
             straightenAngle: refined.straightenAngle ?? 0,
-            processingStatus: { ...workingItem.processingStatus, backgroundRemoval: "completed" },
+            processingStatus: {
+              ...workingItem.processingStatus,
+              backgroundRemoval: refined.refined ? "completed" : "error",
+            },
+            processingError: refined.refined
+              ? workingItem.processingError
+              : {
+                  ...workingItem.processingError,
+                  backgroundRemoval: refined.error || "Studio refinement did not run.",
+                },
           };
 
           setClothingItems((prev) =>
             prev.map((item) => (item.id === newItem.id ? workingItem : item))
           );
-          callbacks?.onBackgroundRemovalComplete?.();
+          if (refined.refined) {
+            callbacks?.onBackgroundRemovalComplete?.();
+          } else {
+            callbacks?.onError?.({
+              message: refined.error || "Studio refinement unavailable.",
+              code: "BACKGROUND_REMOVAL_ERROR",
+            });
+          }
         } catch (error) {
           if (storageKeyRef.current !== capturedStorageKey) return;
           const msg = error instanceof Error ? error.message : "Refinement error";
@@ -322,7 +342,10 @@ export const ClothingProvider: React.FC<{ children: ReactNode }> = ({ children }
             )
           );
 
-          const categoryDataResult = await categorizeClothing(targetUri, detectedColors);
+          const categoryDataResult = await categorizeClothing(targetUri, detectedColors, {
+            cloudApiUrl,
+            authToken,
+          });
           if (storageKeyRef.current !== capturedStorageKey) return;
 
           const finalItem: ClothingItem = {
@@ -379,8 +402,19 @@ export const ClothingProvider: React.FC<{ children: ReactNode }> = ({ children }
   const refineExistingItem = useCallback(
     async (id: string) => {
       const existing = clothingItems.find((i) => i.id === id);
-      if (!existing || !existing.imageUri) return;
-      const refined = await refineClothingImage(existing.imageUri, studioUrl);
+      if (!existing || !existing.imageUri) {
+        throw new Error("No source image found for this item.");
+      }
+      const refined = await refineClothingImage(existing.imageUri, {
+        studioUrl,
+        cloudApiUrl,
+        authToken,
+      });
+      if (!refined.refined) {
+        throw new Error(
+          refined.error || "Cloud studio refinement did not run. Check your connection and try again."
+        );
+      }
       const nextItem: ClothingItem = {
         ...existing,
         backgroundRemovedImageUri: refined.uri,
@@ -392,10 +426,14 @@ export const ClothingProvider: React.FC<{ children: ReactNode }> = ({ children }
             : existing.color,
         updatedAt: new Date().toISOString(),
         processingStatus: { ...existing.processingStatus, backgroundRemoval: "completed" },
+        processingError: { ...existing.processingError, backgroundRemoval: undefined },
       };
       setClothingItems((prev) => prev.map((item) => (item.id === id ? nextItem : item)));
       if (cloudApiUrl && authToken) {
-        cloudUpsertClothing(cloudApiUrl, authToken, nextItem).catch(() => {});
+        const res = await cloudUpsertClothing(cloudApiUrl, authToken, nextItem);
+        if (res.ok && res.syncedItem) {
+          setClothingItems((prev) => prev.map((item) => (item.id === id ? res.syncedItem : item)));
+        }
       }
     },
     [clothingItems, studioUrl, cloudApiUrl, authToken]

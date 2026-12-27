@@ -1,9 +1,21 @@
 import { hashPassword, signToken, verifyPassword, verifyToken } from "./crypto";
+import {
+  analyzePurchaseWithWorkersAi,
+  categorizeWithWorkersAi,
+  deconstructOutfitWithWorkersAi,
+  pinterestIdeasWithWorkersAi,
+  rateLookWithWorkersAi,
+  refineImageInCloud,
+  uint8ToBase64,
+  WorkersAiBinding,
+} from "./ai";
 
 export interface Env {
   DB: D1Database;
   IMAGES?: R2Bucket;
+  AI?: WorkersAiBinding;
   JWT_SECRET?: string;
+  FAL_API_KEY?: string;
   APP_ENV?: string;
 }
 
@@ -123,6 +135,7 @@ export default {
           service: "ai-closet-cloudflare",
           d1: true,
           r2: Boolean(env.IMAGES),
+          ai: Boolean(env.AI),
           imagesStorage: env.IMAGES ? "r2" : "d1-fallback",
           timestamp: new Date().toISOString(),
         });
@@ -366,6 +379,199 @@ export default {
 
         const publicUrl = `${url.origin}/images/${key}`;
         return jsonResponse({ key, url: publicUrl }, 201);
+      }
+
+      // Helper to resolve image_base64 or image_url into bytes + dataUri
+      const resolveImageInput = async (
+        body: Record<string, unknown>
+      ): Promise<
+        | { ok: true; bytes: Uint8Array; contentType: string; dataUri: string }
+        | { ok: false; error: string; status: number }
+      > => {
+        if (typeof body.image_base64 === "string" && body.image_base64.trim()) {
+          const decoded = decodeBase64Image(body.image_base64);
+          if ("error" in decoded) {
+            return { ok: false, error: decoded.error, status: 400 };
+          }
+          const rawB64 = body.image_base64.trim().replace(/^data:[^;]+;base64,/i, "");
+          return {
+            ok: true,
+            bytes: decoded.bytes,
+            contentType: decoded.contentType,
+            dataUri: `data:${decoded.contentType};base64,${rawB64}`,
+          };
+        }
+
+        if (typeof body.image_url === "string" && body.image_url.trim()) {
+          const imgUrl = body.image_url.trim();
+          const ownPrefix = `${url.origin}/images/`;
+          if (imgUrl.startsWith(ownPrefix)) {
+            const key = decodeURIComponent(imgUrl.slice(ownPrefix.length));
+            if (env.IMAGES) {
+              const obj = await env.IMAGES.get(key);
+              if (!obj) return { ok: false, error: "Stored image not found.", status: 404 };
+              const bytes = new Uint8Array(await obj.arrayBuffer());
+              const ct = obj.httpMetadata?.contentType || "image/jpeg";
+              return {
+                ok: true,
+                bytes,
+                contentType: ct,
+                dataUri: `data:${ct};base64,${uint8ToBase64(bytes)}`,
+              };
+            }
+            const row = await env.DB.prepare(
+              "SELECT content_type, data_base64 FROM images WHERE key = ?"
+            )
+              .bind(key)
+              .first<{ content_type: string; data_base64: string }>();
+            if (!row) return { ok: false, error: "Stored image not found.", status: 404 };
+            const decoded = decodeBase64Image(row.data_base64);
+            if ("error" in decoded) return { ok: false, error: decoded.error, status: 500 };
+            const ct = row.content_type || "image/jpeg";
+            return {
+              ok: true,
+              bytes: decoded.bytes,
+              contentType: ct,
+              dataUri: `data:${ct};base64,${row.data_base64}`,
+            };
+          }
+
+          if (imgUrl.startsWith("https://") || imgUrl.startsWith("http://")) {
+            const res = await fetch(imgUrl);
+            if (!res.ok) {
+              return { ok: false, error: `Could not fetch image URL (${res.status}).`, status: 400 };
+            }
+            const ct = res.headers.get("Content-Type") || "image/jpeg";
+            const bytes = new Uint8Array(await res.arrayBuffer());
+            return {
+              ok: true,
+              bytes,
+              contentType: ct,
+              dataUri: `data:${ct};base64,${uint8ToBase64(bytes)}`,
+            };
+          }
+        }
+
+        return { ok: false, error: "Missing image_base64 or image_url.", status: 400 };
+      };
+
+      // AI: Studio Background Removal + Straightening + #FFFFFF Canvas
+      if (request.method === "POST" && path === "/api/ai/refine") {
+        const body = (await request.json()) as Record<string, unknown>;
+        const resolved = await resolveImageInput(body);
+        if ("error" in resolved) {
+          return jsonResponse({ ok: false, refined: false, error: resolved.error }, resolved.status);
+        }
+
+        const result = await refineImageInCloud(env.AI, resolved.bytes, resolved.contentType, {
+          autoStraighten: body.auto_straighten !== false,
+          whiteBg: body.white_bg !== false,
+          size: typeof body.size === "number" ? body.size : 768,
+          falApiKey: env.FAL_API_KEY,
+        });
+
+        if ("error" in result) {
+          return jsonResponse({ ok: false, refined: false, error: result.error }, 502);
+        }
+
+        const key = `users/${auth.userId}/refined-${crypto.randomUUID()}.png`;
+        if (env.IMAGES) {
+          await env.IMAGES.put(key, result.pngBytes, {
+            httpMetadata: { contentType: "image/png" },
+          });
+        } else {
+          await env.DB.prepare(
+            "INSERT INTO images (key, user_id, content_type, data_base64, created_at) VALUES (?, ?, ?, ?, ?)"
+          )
+            .bind(
+              key,
+              auth.userId,
+              "image/png",
+              uint8ToBase64(result.pngBytes),
+              new Date().toISOString()
+            )
+            .run();
+        }
+
+        return jsonResponse({
+          ok: true,
+          refined: true,
+          mode: result.mode,
+          straighten_angle_deg: result.straightenAngleDeg,
+          url: `${url.origin}/images/${key}`,
+          image_base64: `data:image/png;base64,${uint8ToBase64(result.pngBytes)}`,
+        });
+      }
+
+      // AI: Auto-detect garment category, subcategory, colors, season, occasion
+      if (request.method === "POST" && path === "/api/ai/categorize") {
+        const body = (await request.json()) as Record<string, unknown>;
+        const resolved = await resolveImageInput(body);
+        if ("error" in resolved) {
+          return jsonResponse({ error: resolved.error }, resolved.status);
+        }
+        const hinted = Array.isArray(body.hinted_colors)
+          ? body.hinted_colors.map((c) => String(c))
+          : [];
+        const result = await categorizeWithWorkersAi(env.AI, resolved.dataUri, hinted);
+        return jsonResponse(result);
+      }
+
+      // AI: Deconstruct Fit (Reverse-engineer a full outfit photo)
+      if (request.method === "POST" && path === "/api/ai/deconstruct-outfit") {
+        const body = (await request.json()) as Record<string, unknown>;
+        const resolved = await resolveImageInput(body);
+        if ("error" in resolved) {
+          return jsonResponse({ error: resolved.error }, resolved.status);
+        }
+        const result = await deconstructOutfitWithWorkersAi(env.AI, resolved.dataUri);
+        return jsonResponse(result);
+      }
+
+      // AI: Rate My Look (1-10 score + feedback + swap suggestions)
+      if (request.method === "POST" && path === "/api/ai/rate-look") {
+        const body = (await request.json()) as Record<string, unknown>;
+        const resolved = await resolveImageInput(body);
+        if ("error" in resolved) {
+          return jsonResponse({ error: resolved.error }, resolved.status);
+        }
+        const result = await rateLookWithWorkersAi(env.AI, resolved.dataUri, {
+          occasion: typeof body.occasion === "string" ? body.occasion : undefined,
+          aesthetic: typeof body.aesthetic === "string" ? body.aesthetic : undefined,
+          weatherSummary: typeof body.weather_summary === "string" ? body.weather_summary : undefined,
+        });
+        return jsonResponse(result);
+      }
+
+      // AI: Should I Buy This? (Analyze prospective purchase photo)
+      if (request.method === "POST" && path === "/api/ai/analyze-purchase") {
+        const body = (await request.json()) as Record<string, unknown>;
+        const resolved = await resolveImageInput(body);
+        if ("error" in resolved) {
+          return jsonResponse({ error: resolved.error }, resolved.status);
+        }
+        const result = await analyzePurchaseWithWorkersAi(env.AI, resolved.dataUri);
+        return jsonResponse(result);
+      }
+
+      // AI: Pinterest Outfit Finder ideas for 2-6 selected closet items
+      if (request.method === "POST" && path === "/api/ai/pinterest-ideas") {
+        const body = (await request.json()) as Record<string, unknown>;
+        const items = Array.isArray(body.items) ? body.items : [];
+        if (items.length < 2) {
+          return jsonResponse({ error: "Select at least 2 closet items." }, 400);
+        }
+        const normalizedItems = items.slice(0, 6).map((raw) => {
+          const obj = (raw || {}) as Record<string, unknown>;
+          return {
+            category: String(obj.category || "Tops"),
+            subcategory: String(obj.subcategory || "T-Shirts"),
+            color: Array.isArray(obj.color) ? obj.color.map((c) => String(c)) : ["Black"],
+          };
+        });
+        const aesthetic = typeof body.aesthetic === "string" ? body.aesthetic : "Smart Casual";
+        const result = await pinterestIdeasWithWorkersAi(env.AI, normalizedItems, aesthetic);
+        return jsonResponse(result);
       }
 
       // Clothing items CRUD

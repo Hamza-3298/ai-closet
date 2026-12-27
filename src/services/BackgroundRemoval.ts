@@ -1,4 +1,5 @@
 import * as FileSystem from "expo-file-system/legacy";
+import { cloudRefineImage } from "./CloudSync";
 
 const FAL_API_KEY = process.env.EXPO_PUBLIC_FAL_KEY;
 const DEFAULT_STUDIO_URL = process.env.EXPO_PUBLIC_STUDIO_API_URL || "http://localhost:8787";
@@ -8,7 +9,59 @@ export interface RefineImageResult {
   uri: string;
   detectedColors?: string[];
   straightenAngle?: number;
-  mode: "cloud-fal" | "local-studio" | "on-device-studio";
+  mode: "cloud-worker" | "cloud-fal" | "local-studio" | "on-device-studio";
+  refined: boolean;
+  error?: string;
+}
+
+export interface RefineOptions {
+  studioUrl?: string;
+  cloudApiUrl?: string;
+  authToken?: string | null;
+}
+
+async function saveBase64PngToDocuments(dataUriOrB64: string): Promise<string> {
+  const rawBase64 = dataUriOrB64.includes(",") ? dataUriOrB64.split(",")[1] : dataUriOrB64;
+  const fileUri = `${FileSystem.documentDirectory}refined-white-${Date.now()}.png`;
+  await FileSystem.writeAsStringAsync(fileUri, rawBase64, {
+    encoding: FileSystem.EncodingType.Base64,
+  });
+  return fileUri;
+}
+
+async function refineViaCloudWorker(
+  imageUri: string,
+  cloudApiUrl: string,
+  authToken: string
+): Promise<{ result?: RefineImageResult; error?: string }> {
+  const res = await cloudRefineImage(cloudApiUrl, authToken, imageUri);
+  if (!res.ok || !res.data?.refined) {
+    return { error: res.error || "Cloud studio refinement failed." };
+  }
+
+  let localOrCloudUri = res.data.url || "";
+  if (res.data.image_base64) {
+    try {
+      localOrCloudUri = await saveBase64PngToDocuments(res.data.image_base64);
+    } catch {
+      // Fallback to remote URL if documentDirectory write fails (e.g. web)
+      localOrCloudUri = res.data.url || res.data.image_base64;
+    }
+  }
+
+  if (!localOrCloudUri) {
+    return { error: "Cloud studio returned an empty image." };
+  }
+
+  return {
+    result: {
+      uri: localOrCloudUri,
+      straightenAngle:
+        typeof res.data.straighten_angle_deg === "number" ? res.data.straighten_angle_deg : 0,
+      mode: "cloud-worker",
+      refined: true,
+    },
+  };
 }
 
 async function refineViaLocalStudio(
@@ -16,11 +69,15 @@ async function refineViaLocalStudio(
   studioUrl: string
 ): Promise<RefineImageResult | null> {
   try {
-    const base64 = await FileSystem.readAsStringAsync(imageUri, {
+    let base64 = "";
+    if (imageUri.startsWith("http://") || imageUri.startsWith("https://")) {
+      return null;
+    }
+    base64 = await FileSystem.readAsStringAsync(imageUri, {
       encoding: FileSystem.EncodingType.Base64,
     });
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), 5000);
 
     const response = await fetch(`${studioUrl.replace(/\/$/, "")}/refine`, {
       method: "POST",
@@ -52,6 +109,7 @@ async function refineViaLocalStudio(
       detectedColors: Array.isArray(data.detected_colors) ? data.detected_colors : undefined,
       straightenAngle: typeof data.straighten_angle_deg === "number" ? data.straighten_angle_deg : 0,
       mode: "local-studio",
+      refined: true,
     };
   } catch {
     return null;
@@ -60,16 +118,37 @@ async function refineViaLocalStudio(
 
 export const refineClothingImage = async (
   imageUri: string,
-  studioUrl: string = DEFAULT_STUDIO_URL
+  studioOrOptions: string | RefineOptions = DEFAULT_STUDIO_URL
 ): Promise<RefineImageResult> => {
-  // 1. Try local Python Studio Backend first if reachable (fast, free, auto-straightens + white BG)
+  const options: RefineOptions =
+    typeof studioOrOptions === "string"
+      ? { studioUrl: studioOrOptions }
+      : studioOrOptions;
+  const studioUrl = options.studioUrl || DEFAULT_STUDIO_URL;
+
+  let cloudError: string | undefined;
+
+  // 1. Primary: Cloud Studio Refinement via Cloudflare Worker (works on iPhone anywhere)
+  if (options.cloudApiUrl && options.authToken) {
+    const cloudRes = await refineViaCloudWorker(
+      imageUri,
+      options.cloudApiUrl,
+      options.authToken
+    );
+    if (cloudRes.result) {
+      return cloudRes.result;
+    }
+    cloudError = cloudRes.error;
+  }
+
+  // 2. Secondary: Local Python Studio Backend if configured and reachable
   const localResult = await refineViaLocalStudio(imageUri, studioUrl);
   if (localResult) {
     return localResult;
   }
 
-  // 2. Try Cloud fal.ai BiRefNet if API key is configured
-  if (FAL_API_KEY) {
+  // 3. Tertiary: Direct fal.ai BiRefNet if EXPO_PUBLIC_FAL_KEY is configured
+  if (FAL_API_KEY && !imageUri.startsWith("http")) {
     try {
       const base64 = await FileSystem.readAsStringAsync(imageUri, {
         encoding: FileSystem.EncodingType.Base64,
@@ -119,7 +198,7 @@ export const refineClothingImage = async (
                 const fileUri = `${FileSystem.documentDirectory}background-removed-${Date.now()}.png`;
                 const dl = await FileSystem.createDownloadResumable(imageUrl, fileUri).downloadAsync();
                 if (dl && dl.status === 200) {
-                  return { uri: dl.uri, mode: "cloud-fal" };
+                  return { uri: dl.uri, mode: "cloud-fal", refined: true };
                 }
               }
             }
@@ -127,23 +206,31 @@ export const refineClothingImage = async (
         }
       }
     } catch (err) {
-      console.warn("Cloud BG removal failed, falling back to on-device studio framing:", err);
+      cloudError = err instanceof Error ? err.message : cloudError;
     }
   }
 
-  // 3. Zero-config on-device studio fallback: copy to persistent documentDirectory so it's safely stored
+  // 4. Honest fallback: preserve persistent local copy if possible, but explicitly report refined: false
+  let safeUri = imageUri;
   try {
     const ext = imageUri.split(".").pop()?.split("?")[0] || "jpg";
-    const safeUri = `${FileSystem.documentDirectory}closet-item-${Date.now()}.${ext}`;
+    const copyTarget = `${FileSystem.documentDirectory}closet-item-${Date.now()}.${ext}`;
     if (imageUri.startsWith("file://") || imageUri.startsWith("/")) {
-      await FileSystem.copyAsync({ from: imageUri, to: safeUri });
-      return { uri: safeUri, mode: "on-device-studio" };
+      await FileSystem.copyAsync({ from: imageUri, to: copyTarget });
+      safeUri = copyTarget;
     }
   } catch {
-    // Keep original URI if copy isn't needed (e.g. web blob/data URI)
+    // Keep original URI
   }
 
-  return { uri: imageUri, mode: "on-device-studio" };
+  return {
+    uri: safeUri,
+    mode: "on-device-studio",
+    refined: false,
+    error:
+      cloudError ||
+      "Cloud background removal is unavailable. Please sign in to Cloud Sync and try again.",
+  };
 };
 
 export const removeBackground = async (imageUri: string): Promise<string> => {
