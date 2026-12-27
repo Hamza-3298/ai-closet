@@ -1,0 +1,19 @@
+name = "ai-closet-api"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Override JWT_SECRET in production with: npx wrangler secret put JWT_SECRET
+APP_ENV = "production"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ai-closet-db"
+# Replace database_id with the ID returned by: npx wrangler d1 create ai-closet-db
+database_id = "1a1f17de-7e41-4434-9461-46f557161a69"
+migrations_dir = "migrations"
+
+# Enable R2 in Cloudflare Dashboard -> R2, run `npx wrangler r2 bucket create ai-closet-images`, then uncomment below:
+# [[r2_buckets]]
+# binding = "IMAGES"
+# bucket_name = "ai-closet-images"
